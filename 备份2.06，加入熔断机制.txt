@@ -1,0 +1,73 @@
+@echo off
+setlocal
+chcp 65001 >nul
+cd /d "E:\SoftWare\cloudflareIp\CloudflareST146"
+
+echo =================================================
+echo [0/5] 正在初始化网络环境...
+:: 【核心修改1】无论之前状态如何，先强制关闭 Windows 系统代理，确保测速直连
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyEnable /t REG_DWORD /d 0 /f >nul
+echo 系统代理已强制关闭，准备测速。
+
+echo [1/5] 检查并清理环境...
+git reset --hard >nul 2>&1
+
+echo [2/5] 极速测速中 (约30-60秒)...
+:: 确保程序存在
+if exist "cfst.exe" (
+    :: 测速参数
+    cfst.exe -f ip_source.txt -n 500 -dn 5 -dt 4 -tl 200 -o result.csv -p 0
+) else (
+    echo [错误] 找不到 cfst.exe
+    pause & exit
+)
+
+echo [3/5] 智能筛选与熔断检查...
+if not exist "result.csv" (
+    echo [错误] 测速失败，result.csv 不存在。
+    goto :FailSafe
+)
+
+:: 1. 先把结果写入一个临时文件 ip_new.txt，不要直接覆盖 ip.txt
+powershell -Command "$csv = Import-Csv result.csv; $csv | Where-Object { [double]$_.'下载速度(MB/s)' -gt 0.5 } | ForEach-Object { $ip = if ($_.IP) { $_.IP } else { $_.'IP 地址' }; $loc = if ($_.matched) { $_.matched } elseif ($_.check) { $_.check } else { $_.'地区码' }; $speed = $_.'下载速度(MB/s)'; if ($ip) { $ip + ':443#' + $loc + '_' + $speed + 'M' } } | Out-File -Encoding ASCII ip_new.txt"
+
+:: 2. 检查临时文件是否有内容 (使用 findstr 查找是否有字符)
+findstr "." ip_new.txt >nul
+if %errorlevel% neq 0 (
+    echo [警告] 本次测速未找到合规 IP (可能速度未达标)！
+    echo [保底] 触发熔断机制：保留旧文件，放弃本次更新。
+    goto :FailSafe
+)
+
+:: 3. 如果文件有内容，说明成功了，覆盖旧文件
+echo [成功] 找到优质 IP，覆盖旧文件...
+move /y ip_new.txt ip.txt
+
+echo [4/5] 上传到 GitHub...
+:: Git 代理设置
+git config --global http.proxy http://127.0.0.1:7890
+git config --global https.proxy http://127.0.0.1:7890
+git config --global http.sslVerify false
+
+git pull origin main --rebase
+git add ip.txt
+git commit -m "Auto update (Success)"
+git push origin master:main
+goto :End
+
+:FailSafe
+:: 失败处理区：清理临时文件，不做 Git 上传
+if exist "ip_new.txt" del "ip_new.txt"
+echo [结束] 保持原有 IP 库不变。
+timeout /t 5
+exit
+
+:End
+echo [5/5] 恢复网络环境...
+:: 【核心修改2】任务完成后，自动打开系统代理（方便您直接上网）
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyEnable /t REG_DWORD /d 1 /f >nul
+echo 系统代理已自动开启！
+
+echo =================================================
+echo 全部完成！5秒后自动关闭。
+timeout /t 5	
